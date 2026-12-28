@@ -1,0 +1,41 @@
+workflows:
+  build-doppelganger-ipa:
+    name: Build Doppelganger IPA (unsigned)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install XcodeGen
+        script: |
+          brew install xcodegen
+      - name: Generate the Xcode project
+        script: |
+          xcodegen generate
+      - name: Build the app (unsigned)
+        script: |
+          xcodebuild \
+            -project Doppelganger.xcodeproj \
+            -scheme Doppelganger \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$PWD/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+      - name: Package the IPA
+        script: |
+          APP_PATH="DerivedData/Build/Products/Release-iphoneos/Doppelganger.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Built app not found at $APP_PATH"
+            find DerivedData -name "*.app" -maxdepth 6
+            exit 1
+          fi
+          rm -rf Payload Doppelganger.ipa
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry Doppelganger.ipa Payload
+          ls -lh Doppelganger.ipa
+    artifacts:
+      - Doppelganger.ipa
