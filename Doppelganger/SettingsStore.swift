@@ -77,8 +77,11 @@ final class SettingsStore: ObservableObject {
     lanAddress = defaults.string(forKey: Keys.lanAddress) ?? "http://192.168.12.177:11434"
     let storedModel = defaults.string(forKey: Keys.model)
     if storedModel == nil || storedModel == SettingsStore.legacyMainModel {
-      model = SettingsStore.defaultModel
-      defaults.set(model, forKey: Keys.model)
+      // Local constant first: `model` itself cannot be read back
+      // until every stored property is initialized.
+      let resolved = SettingsStore.defaultModel
+      model = resolved
+      defaults.set(resolved, forKey: Keys.model)
     } else {
       model = storedModel!
     }

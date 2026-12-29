@@ -218,12 +218,14 @@ private struct ShareView: View {
         title = String((trimmedQuestion.isEmpty ? content : trimmedQuestion).prefix(60))
         // A reply is best-effort here: the shared content is filed
         // either way, and Doppelganger can answer in the chat.
-        if let reply = try? await OllamaClient.streamChat(
+        let reply = try? await OllamaClient.streamChat(
           bases: [ollama],
           model: model,
           messages: [.init(role: "user", content: userText)],
-          numCtx: 4096
-        ) { _ in } {
+          numCtx: 4096,
+          onToken: { _ in }
+        )
+        if let reply {
           messages.append(ChatMessage(role: "assistant", content: reply))
         }
       }
