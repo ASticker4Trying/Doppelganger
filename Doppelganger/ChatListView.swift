@@ -1,24 +1,23 @@
 import SwiftUI
 
-/// The conversation log, straight from the PC. Rows are buttons in
-/// words; rename and delete live inside each chat as well as in the
-/// row's menu, so nothing depends on a gesture alone.
+/// The conversation log, straight from the PC — summaries only, so
+/// opening the app no longer downloads every message of every chat
+/// (audit finding 14). Rows are buttons in words; pin and delete
+/// live in the row's menu, delete always asks first (finding 1),
+/// and a labeled Reload button stands in for pull-to-refresh,
+/// which VoiceOver cannot do (finding 15).
 struct ChatListView: View {
   @EnvironmentObject private var store: ChatStore
   @EnvironmentObject private var speech: SpeechController
   @State private var searchText = ""
   @State private var showingChat = false
-
-  private var displayedChats: [ChatConversation] {
-    if store.searchResults != nil { return store.searchResults ?? [] }
-    return store.chats
-  }
+  @State private var pendingDeletion: ChatSummary?
 
   var body: some View {
     NavigationStack {
       Group {
         switch store.listState {
-        case .loading where store.chats.isEmpty:
+        case .loading where store.summaries.isEmpty:
           VStack(spacing: 12) {
             ProgressView()
             Text("Loading chats from the PC…")
@@ -26,7 +25,7 @@ struct ChatListView: View {
           }
           .accessibilityElement(children: .combine)
           .accessibilityLabel("Loading chats from the PC")
-        case .failed(let message) where store.chats.isEmpty:
+        case .failed(let message) where store.summaries.isEmpty:
           VStack(alignment: .leading, spacing: 12) {
             Text(message)
               .foregroundStyle(.secondary)
@@ -52,55 +51,120 @@ struct ChatListView: View {
           }
           .accessibilityLabel("New chat")
         }
+        ToolbarItem(placement: .secondaryAction) {
+          Button {
+            Task { await store.loadChats() }
+          } label: {
+            Label("Reload chats", systemImage: "arrow.clockwise")
+          }
+          .accessibilityLabel("Reload chats")
+        }
       }
       .navigationDestination(isPresented: $showingChat) {
         ChatView()
+      }
+      .confirmationDialog(
+        "Delete this chat?", isPresented: deletionBinding, titleVisibility: .visible
+      ) {
+        Button("Delete chat", role: .destructive) {
+          if let summary = pendingDeletion {
+            Task { await store.deleteChat(id: summary.id) }
+          }
+          pendingDeletion = nil
+        }
+        Button("Cancel", role: .cancel) {
+          pendingDeletion = nil
+        }
+      } message: {
+        Text("This removes “\(pendingDeletion?.title ?? "this chat")” from the PC as well. It cannot be undone.")
       }
       .task {
         if store.listState == .idle {
           await store.loadChats()
         }
-      }
-      .refreshable {
-        await store.loadChats()
+        await store.loadAvailableModels()
       }
     }
   }
 
+  private var deletionBinding: Binding<Bool> {
+    Binding(
+      get: { pendingDeletion != nil },
+      set: { if !$0 { pendingDeletion = nil } }
+    )
+  }
+
   private var chatList: some View {
     List {
-      if store.searchResults != nil {
+      if let message = store.listStatusMessage {
         Section {
-          if displayedChats.isEmpty {
+          Text(message)
+            .foregroundStyle(.secondary)
+            .accessibilityElement(children: .combine)
+        }
+      }
+      if let results = store.searchResults {
+        Section {
+          if results.isEmpty {
             Text("No chats match that search.")
               .foregroundStyle(.secondary)
+              .accessibilityElement(children: .combine)
+          } else {
+            ForEach(results) { chat in
+              Button {
+                speech.stop()
+                store.openChat(full: chat)
+                showingChat = true
+              } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                  Text(chat.title)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                  Text(Self.subtitle(count: chat.messages.count, updated: chat.updated))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+              }
+              .accessibilityLabel("Open chat: \(chat.title). \(Self.subtitle(count: chat.messages.count, updated: chat.updated))")
+            }
           }
         } header: {
           Text("Search results")
         }
       }
       Section {
-        ForEach(displayedChats) { chat in
+        if store.summaries.isEmpty && store.searchResults == nil && store.listState == .loaded {
+          Text("No chats yet. Your chats live on the PC.")
+            .foregroundStyle(.secondary)
+            .accessibilityElement(children: .combine)
+        }
+        ForEach(store.summaries) { summary in
           Button {
             speech.stop()
-            Task {
-              await store.openChat(chat)
-              showingChat = true
-            }
+            store.openChat(summary: summary)
+            showingChat = true
           } label: {
             VStack(alignment: .leading, spacing: 2) {
-              Text(chat.title)
+              Text(summary.title)
                 .font(.headline)
                 .foregroundStyle(.primary)
-              Text(Self.subtitle(for: chat))
+              Text(Self.subtitle(count: summary.messageCount, updated: summary.updated))
                 .font(.caption)
                 .foregroundStyle(.secondary)
             }
           }
-          .accessibilityLabel("Open chat: \(chat.title). \(Self.subtitle(for: chat))")
+          .accessibilityLabel(
+            "Open chat: \(summary.title). \(Self.subtitle(count: summary.messageCount, updated: summary.updated))\(store.isPinned(summary.id) ? ". Pinned." : "")")
           .contextMenu {
+            Button {
+              store.togglePin(id: summary.id)
+            } label: {
+              Label(
+                store.isPinned(summary.id) ? "Unpin chat" : "Pin chat",
+                systemImage: store.isPinned(summary.id) ? "pin.slash" : "pin")
+            }
             Button(role: .destructive) {
-              Task { await store.deleteChat(chat) }
+              pendingDeletion = summary
             } label: {
               Label("Delete chat", systemImage: "trash")
             }
@@ -120,10 +184,9 @@ struct ChatListView: View {
     }
   }
 
-  static func subtitle(for chat: ChatConversation) -> String {
-    let count = chat.messages.count
+  static func subtitle(count: Int, updated: String?) -> String {
     let turns = count == 1 ? "1 message" : "\(count) messages"
-    if let updated = chat.updated, let date = isoFormatter.date(from: updated) {
+    if let updated, let date = isoFormatter.date(from: updated) {
       return "\(turns), last active \(displayFormatter.string(from: date))"
     }
     return turns

@@ -14,13 +14,16 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: Doppelganger
+    dependencies:
+      - target: DoppelgangerShare
+        embed: true
     info:
       path: Doppelganger/Info.plist
       properties:
         CFBundleDisplayName: Doppelganger
         CFBundleName: Doppelganger
-        CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: "1.1"
+        CFBundleVersion: "2"
         ITSAppUsesNonExemptEncryption: false
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
@@ -38,10 +41,50 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.kita.doppelganger
         PRODUCT_NAME: Doppelganger
-        MARKETING_VERSION: "1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "1.1"
+        CURRENT_PROJECT_VERSION: "2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        DEVELOPMENT_TEAM: ""
+  DoppelgangerShare:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: ShareExtension
+      - path: Doppelganger/Models.swift
+      - path: Doppelganger/OllamaClient.swift
+      - path: Doppelganger/PCChatService.swift
+      - path: Doppelganger/TextClean.swift
+      - path: Doppelganger/SettingsStore.swift
+    info:
+      path: ShareExtension/Info.plist
+      properties:
+        CFBundleDisplayName: Doppelganger
+        CFBundleName: DoppelgangerShare
+        CFBundleShortVersionString: "1.1"
+        CFBundleVersion: "2"
+        ITSAppUsesNonExemptEncryption: false
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsText: true
+              NSExtensionActivationSupportsWebURL: true
+              NSExtensionActivationSupportsImageWithMaxCount: 4
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.kita.doppelganger.share
+        PRODUCT_NAME: DoppelgangerShare
+        MARKETING_VERSION: "1.1"
+        CURRENT_PROJECT_VERSION: "2"
         TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO

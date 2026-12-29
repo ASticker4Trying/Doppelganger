@@ -4,83 +4,123 @@ import Foundation
 /// Doppelganger's chats and memories live. Same service Blind Sight
 /// syncs to; this app uses its /chats collection for the
 /// conversation log, /context for memory pulled into a new chat,
-/// and POST /memories for "Remember this".
+/// POST /memories for "Remember this", and POST /notes for the
+/// reply toolkit's "Save as a note".
 ///
-/// Unlike Blind Sight's silent memory calls, chat reads and writes
-/// report failure: the chat list has to be able to say honestly
-/// "the PC did not answer" instead of pretending a chat is empty.
+/// Build 2: one shared session per timeout class (audit finding
+/// 12), candidate base URLs tried in order on transport failure
+/// (feature 15, LAN fallback), a summaries list call that carries
+/// no message bodies (audit finding 14), and a context fetch on a
+/// short fuse so a hung memory service can never gate a reply
+/// (audit finding 11).
 enum PCChatService {
   enum ServiceError: Error {
     case badAddress
     case http(Int)
   }
 
-  private static var session: URLSession {
-    let configuration = URLSessionConfiguration.ephemeral
+  /// The one session for chat traffic, reused for every call.
+  private static let session: URLSession = {
+    let configuration = URLSessionConfiguration.default
     configuration.timeoutIntervalForRequest = 15
     configuration.timeoutIntervalForResource = 30
     configuration.waitsForConnectivity = false
     return URLSession(configuration: configuration)
-  }
+  }()
+
+  /// A short-fuse session for the memory-context fetch only:
+  /// memories improve a prompt, they never gate one.
+  private static let contextSession: URLSession = {
+    let configuration = URLSessionConfiguration.default
+    configuration.timeoutIntervalForRequest = 2.5
+    configuration.timeoutIntervalForResource = 5
+    configuration.waitsForConnectivity = false
+    return URLSession(configuration: configuration)
+  }()
 
   // MARK: - Chats
 
-  static func listChats(base: URL?) async throws -> [ChatConversation] {
-    let data = try await data(for: request(base: base, path: "chats", method: "GET"))
-    return try JSONDecoder().decode([ChatConversation].self, from: data)
+  /// The chat list, summaries only: id, title, model, message
+  /// count, stamps. No message bodies cross the wire.
+  static func listSummaries(bases: [URL]) async throws -> [ChatSummary] {
+    let data = try await data(bases: bases, makeRequest: { base in
+      var components = URLComponents(
+        url: base.appendingPathComponent("chats"), resolvingAgainstBaseURL: false)
+      components?.queryItems = [URLQueryItem(name: "summary", value: "1")]
+      guard let url = components?.url else { throw ServiceError.badAddress }
+      var request = URLRequest(url: url)
+      request.httpMethod = "GET"
+      return request
+    })
+    return try JSONDecoder().decode([ChatSummary].self, from: data)
   }
 
-  static func getChat(base: URL?, id: String) async throws -> ChatConversation {
-    let data = try await data(for: request(base: base, path: "chats/\(id)", method: "GET"))
+  static func getChat(bases: [URL], id: String) async throws -> ChatConversation {
+    let data = try await data(bases: bases, makeRequest: { base in
+      var request = URLRequest(url: base.appendingPathComponent("chats/\(id)"))
+      request.httpMethod = "GET"
+      return request
+    })
     return try JSONDecoder().decode(ChatConversation.self, from: data)
   }
 
-  static func searchChats(base: URL?, query: String) async throws -> [ChatConversation] {
-    guard let base else { throw ServiceError.badAddress }
-    var components = URLComponents(url: base.appendingPathComponent("chats/search"), resolvingAgainstBaseURL: false)
-    components?.queryItems = [URLQueryItem(name: "q", value: query)]
-    guard let url = components?.url else { throw ServiceError.badAddress }
-    var request = URLRequest(url: url)
-    request.httpMethod = "GET"
-    let data = try await data(for: request)
+  static func searchChats(bases: [URL], query: String) async throws -> [ChatConversation] {
+    let data = try await data(bases: bases, makeRequest: { base in
+      var components = URLComponents(
+        url: base.appendingPathComponent("chats/search"), resolvingAgainstBaseURL: false)
+      components?.queryItems = [URLQueryItem(name: "q", value: query)]
+      guard let url = components?.url else { throw ServiceError.badAddress }
+      var request = URLRequest(url: url)
+      request.httpMethod = "GET"
+      return request
+    })
     return try JSONDecoder().decode([ChatConversation].self, from: data)
   }
 
   /// Creates the chat on the PC and returns it with its store id.
-  static func createChat(base: URL?, chat: ChatConversation) async throws -> ChatConversation {
+  static func createChat(bases: [URL], chat: ChatConversation) async throws -> ChatConversation {
     var body = chat
     body.id = ""  // the store assigns the real id
-    let data = try await data(for: request(base: base, path: "chats", method: "POST", body: body))
+    let data = try await data(bases: bases, makeRequest: { base in
+      try request(base: base, path: "chats", method: "POST", body: body)
+    })
     return try JSONDecoder().decode(ChatConversation.self, from: data)
   }
 
   /// Replaces the stored chat (title, model, messages) and returns
   /// the stored copy with its fresh updated stamp.
-  static func updateChat(base: URL?, chat: ChatConversation) async throws -> ChatConversation {
-    let data = try await data(for: request(base: base, path: "chats/\(chat.id)", method: "PUT", body: chat))
+  static func updateChat(bases: [URL], chat: ChatConversation) async throws -> ChatConversation {
+    let data = try await data(bases: bases, makeRequest: { base in
+      try request(base: base, path: "chats/\(chat.id)", method: "PUT", body: chat)
+    })
     return try JSONDecoder().decode(ChatConversation.self, from: data)
   }
 
   @discardableResult
-  static func deleteChat(base: URL?, id: String) async throws -> Bool {
-    _ = try await data(for: request(base: base, path: "chats/\(id)", method: "DELETE"))
+  static func deleteChat(bases: [URL], id: String) async throws -> Bool {
+    _ = try await data(bases: bases, makeRequest: { base in
+      var request = URLRequest(url: base.appendingPathComponent("chats/\(id)"))
+      request.httpMethod = "DELETE"
+      return request
+    })
     return true
   }
 
   // MARK: - Memory
 
   /// Memories relevant to a question, to fold into a new chat's
-  /// context. Silent-failure like Blind Sight's: a dead memory
-  /// service must never block a chat, so this returns empty.
-  static func contextMemories(base: URL?, question: String) async -> [String] {
-    guard let base,
+  /// context. Silent-failure like Blind Sight's, and on a short
+  /// fuse (audit finding 11): a dead memory service must never
+  /// block or delay a chat, so this returns empty, quickly.
+  static func contextMemories(bases: [URL], question: String) async -> [String] {
+    guard let base = bases.first,
       var components = URLComponents(url: base.appendingPathComponent("context"), resolvingAgainstBaseURL: false)
     else { return [] }
     components.queryItems = [URLQueryItem(name: "q", value: question)]
     guard let url = components.url else { return [] }
     var request = URLRequest(url: url)
     request.httpMethod = "GET"
-    guard let data = try? await session.data(for: request).0,
+    guard let data = try? await contextSession.data(for: request).0,
       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
       let memories = json["memories"] as? [String]
     else { return [] }
@@ -89,38 +129,65 @@ enum PCChatService {
 
   /// Files one memory. Reports success — the "Remember this"
   /// button tells him plainly whether the note was kept.
-  static func saveMemory(base: URL?, text: String) async -> Bool {
-    guard let base else { return false }
-    var request = URLRequest(url: base.appendingPathComponent("memories"))
-    request.httpMethod = "POST"
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    request.httpBody = try? JSONSerialization.data(withJSONObject: ["text": text])
-    do {
-      let (_, response) = try await session.data(for: request)
-      guard let http = response as? HTTPURLResponse else { return false }
-      return (200..<300).contains(http.statusCode)
-    } catch {
-      return false
-    }
+  static func saveMemory(bases: [URL], text: String) async -> Bool {
+    await postJSON(bases: bases, path: "memories", object: ["text": text])
+  }
+
+  /// Files one note (the reply toolkit's "Save as a note"). The
+  /// store's /notes collection is Blind Sight's structured mirror;
+  /// a saved reply rides along as kind "reply".
+  static func saveNote(bases: [URL], text: String) async -> Bool {
+    await postJSON(bases: bases, path: "notes", object: ["text": text, "kind": "reply"])
   }
 
   // MARK: - Plumbing
 
-  private static func request(base: URL?, path: String, method: String, body: ChatConversation? = nil) throws -> URLRequest {
-    guard let base else { throw ServiceError.badAddress }
+  private static func postJSON(bases: [URL], path: String, object: [String: String]) async -> Bool {
+    guard !bases.isEmpty,
+      let body = try? JSONSerialization.data(withJSONObject: object)
+    else { return false }
+    for base in bases {
+      var request = URLRequest(url: base.appendingPathComponent(path))
+      request.httpMethod = "POST"
+      request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      request.httpBody = body
+      do {
+        let (_, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { continue }
+        return (200..<300).contains(http.statusCode)
+      } catch {
+        continue
+      }
+    }
+    return false
+  }
+
+  private static func request(base: URL, path: String, method: String, body: ChatConversation) throws -> URLRequest {
     var request = URLRequest(url: base.appendingPathComponent(path))
     request.httpMethod = method
-    if let body {
-      request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-      request.httpBody = try JSONEncoder().encode(body)
-    }
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.httpBody = try JSONEncoder().encode(body)
     return request
   }
 
-  private static func data(for request: URLRequest) async throws -> Data {
-    let (data, response) = try await session.data(for: request)
-    guard let http = response as? HTTPURLResponse else { throw ServiceError.http(-1) }
-    guard (200..<300).contains(http.statusCode) else { throw ServiceError.http(http.statusCode) }
-    return data
+  /// Runs a request against each candidate base in order; only a
+  /// transport failure (URLError) moves on to the next base — an
+  /// HTTP answer, good or bad, is an answer.
+  private static func data(bases: [URL], makeRequest: (URL) throws -> URLRequest) async throws -> Data {
+    guard !bases.isEmpty else { throw ServiceError.badAddress }
+    var lastError: Error?
+    for base in bases {
+      do {
+        let request = try makeRequest(base)
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw ServiceError.http(-1) }
+        guard (200..<300).contains(http.statusCode) else { throw ServiceError.http(http.statusCode) }
+        return data
+      } catch let error as URLError {
+        lastError = error
+        continue
+      }
+    }
+    throw lastError ?? ServiceError.badAddress
   }
 }
