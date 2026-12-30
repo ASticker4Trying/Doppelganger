@@ -158,7 +158,7 @@ final class ChatStore: ObservableObject {
     speech.stop()
     generationTask?.cancel()
     isGenerating = false
-    current = ChatConversation(title: "New chat", model: settings.model)
+    current = ChatConversation(title: "New chat", model: settings.activeModel)
     currentLoading = false
     contextMemories = []
     contextFetched = false
@@ -266,7 +266,7 @@ final class ChatStore: ObservableObject {
         : (pendingDocumentName ?? "Photo question")
       autoTitlePending = true
     }
-    chat.model = settings.model
+    chat.model = settings.activeModel
     current = chat
     clearPending()
     Announce.post("Message sent.")
@@ -392,12 +392,7 @@ final class ChatStore: ObservableObject {
         }
       }
       do {
-        let full = try await OllamaClient.streamChat(
-          bases: self.settings.ollamaBaseURLs,
-          model: self.settings.model,
-          messages: outgoing,
-          numCtx: self.settings.numCtx
-        ) { piece in
+        let full = try await self.streamReply(messages: outgoing) { piece in
           buffer.append(piece)
         }
         flushTask.cancel()
@@ -452,22 +447,27 @@ final class ChatStore: ObservableObject {
     case .failed(let error):
       if partial.isEmpty {
         chat.messages.remove(at: index)
-        statusMessage = "The reply did not arrive. \(Self.plain(error))"
+        statusMessage = "The reply did not arrive. \(Self.plain(error, mode: settings.providerMode))"
       } else {
-        statusMessage = "The reply stopped early. \(Self.plain(error))"
+        statusMessage = "The reply stopped early. \(Self.plain(error, mode: settings.providerMode))"
       }
       current = chat
       Announce.post("The reply did not arrive.")
-      // A transport failure with nothing received means the PC is
-      // unreachable: the message goes to the outbox (feature 6)
-      // and is sent when the PC answers again.
+      // A transport failure with nothing received means whoever
+      // answers is unreachable: the message goes to the outbox
+      // (feature 6) and is sent when they answer again.
       if error is URLError, partial.isEmpty, let messageID = userMessageID,
         !outbox.contains(where: { $0.messageID == messageID })
       {
         outbox.append(OutboxItem(chat: chat, messageID: messageID))
         saveOutbox()
-        statusMessage = "The PC did not answer. Your message is in the outbox and will be sent when the PC is back."
-        Announce.post("The PC did not answer. Your message will be sent when the PC is back.")
+        if settings.providerMode == .openRouter {
+          statusMessage = "OpenRouter did not answer. Your message is in the outbox and will be sent when it is back."
+          Announce.post("OpenRouter did not answer. Your message will be sent when it is back.")
+        } else {
+          statusMessage = "The PC did not answer. Your message is in the outbox and will be sent when the PC is back."
+          Announce.post("The PC did not answer. Your message will be sent when the PC is back.")
+        }
       }
     }
     Task { await self.persistCurrent() }
@@ -481,6 +481,72 @@ final class ChatStore: ObservableObject {
     else { return }
     chat.messages[index].content += piece
     current = chat
+  }
+
+  // MARK: - Backends (build 3)
+
+  /// One streamed reply from whoever answers in the current
+  /// mode. The PC path is builds 1–2 unchanged; the OpenRouter
+  /// path needs its endpoint and the Keychain key, and fails
+  /// plainly when either is missing. Everything around the call —
+  /// the buffer, announcements, stop, save, memory pull — is
+  /// shared, and the memory pull above runs off the PC store in
+  /// both modes.
+  private func streamReply(
+    messages: [OllamaClient.OutgoingMessage],
+    onToken: @escaping (String) -> Void
+  ) async throws -> String {
+    switch settings.providerMode {
+    case .pc:
+      return try await OllamaClient.streamChat(
+        bases: settings.ollamaBaseURLs,
+        model: settings.model,
+        messages: messages,
+        numCtx: settings.numCtx,
+        onToken: onToken
+      )
+    case .openRouter:
+      guard let endpoint = settings.openRouterBaseURL else {
+        throw OpenRouterClient.ClientError.badAddress
+      }
+      guard let key = settings.openRouterAPIKey else {
+        throw OpenRouterClient.ClientError.noKey
+      }
+      return try await OpenRouterClient.streamChat(
+        endpoint: endpoint,
+        apiKey: key,
+        model: settings.openRouterModel,
+        messages: messages,
+        onToken: onToken
+      )
+    }
+  }
+
+  /// One non-streaming completion from the current backend, for
+  /// the housekeeping calls (rolling summary, auto-title).
+  private func completeReply(messages: [OllamaClient.OutgoingMessage]) async throws -> String {
+    switch settings.providerMode {
+    case .pc:
+      return try await OllamaClient.complete(
+        bases: settings.ollamaBaseURLs,
+        model: settings.model,
+        messages: messages,
+        numCtx: settings.numCtx
+      )
+    case .openRouter:
+      guard let endpoint = settings.openRouterBaseURL else {
+        throw OpenRouterClient.ClientError.badAddress
+      }
+      guard let key = settings.openRouterAPIKey else {
+        throw OpenRouterClient.ClientError.noKey
+      }
+      return try await OpenRouterClient.complete(
+        endpoint: endpoint,
+        apiKey: key,
+        model: settings.openRouterModel,
+        messages: messages
+      )
+    }
   }
 
   // MARK: - Long-chat summary (feature 4)
@@ -509,11 +575,8 @@ final class ChatStore: ObservableObject {
           .joined(separator: "\n"))
     let prompt = parts.joined(separator: "\n\n")
       + "\n\nWrite a compact summary of this conversation so far: the topics, decisions, and any facts worth remembering. Plain sentences only."
-    guard let raw = try? await OllamaClient.complete(
-      bases: settings.ollamaBaseURLs,
-      model: settings.model,
-      messages: [.init(role: "user", content: prompt)],
-      numCtx: settings.numCtx
+    guard let raw = try? await completeReply(
+      messages: [.init(role: "user", content: prompt)]
     ) else { return }
     let summary = TextClean.plain(raw).trimmingCharacters(in: .whitespacesAndNewlines)
     guard !summary.isEmpty else { return }
@@ -540,11 +603,8 @@ final class ChatStore: ObservableObject {
 
       Reply with only the title. No quotes, and no punctuation at the end.
       """
-    guard let raw = try? await OllamaClient.complete(
-      bases: settings.ollamaBaseURLs,
-      model: settings.model,
-      messages: [.init(role: "user", content: prompt)],
-      numCtx: settings.numCtx
+    guard let raw = try? await completeReply(
+      messages: [.init(role: "user", content: prompt)]
     ) else { return }
     var title = TextClean.plain(raw)
       .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -645,7 +705,15 @@ final class ChatStore: ObservableObject {
 
   /// The awake-status line (feature 3): reads /api/ps and says, in
   /// plain words, whether the first reply will be instant or slow.
+  /// In OpenRouter mode (build 3) there is no model to wake — the
+  /// line says whether the key is in place instead.
   func refreshAwakeStatus() async {
+    if settings.providerMode == .openRouter {
+      modelAwakeText = settings.openRouterKeyPresent
+        ? "OpenRouter answers. Chats are still saved on the PC."
+        : "OpenRouter needs its key. Add it in Settings."
+      return
+    }
     do {
       let loaded = try await OllamaClient.loadedModels(bases: settings.ollamaBaseURLs)
       if loaded.contains(settings.model) {
@@ -664,6 +732,10 @@ final class ChatStore: ObservableObject {
   /// reply starts at once. Covers the hours after the PC's own
   /// warm-hours task stops (23:00).
   func wakeModel() {
+    if settings.providerMode == .openRouter {
+      Announce.post("There is nothing to wake. OpenRouter answers right away.")
+      return
+    }
     Task {
       do {
         try await OllamaClient.warmUp(bases: settings.ollamaBaseURLs, model: settings.model)
@@ -677,16 +749,30 @@ final class ChatStore: ObservableObject {
 
   /// Pre-warm on open (feature 11): quietly loads the model while
   /// he is still typing his first message. Silent on failure.
+  /// PC mode only — OpenRouter has nothing to warm.
   func prewarm() {
+    guard settings.providerMode == .pc else { return }
     Task {
       try? await OllamaClient.warmUp(bases: settings.ollamaBaseURLs, model: settings.model)
     }
   }
 
-  /// Refreshes the server-driven model list (feature 1).
+  /// Refreshes the server-driven model list (feature 1). In
+  /// OpenRouter mode (build 3) the list is OpenRouter's own,
+  /// fetched with the saved key; without a key the picker keeps
+  /// the current choice.
   func loadAvailableModels() async {
-    if let models = try? await OllamaClient.listModels(bases: settings.ollamaBaseURLs) {
-      settings.availableModels = models
+    switch settings.providerMode {
+    case .pc:
+      if let models = try? await OllamaClient.listModels(bases: settings.ollamaBaseURLs) {
+        settings.availableModels = models
+      }
+    case .openRouter:
+      guard let endpoint = settings.openRouterBaseURL,
+        let key = settings.openRouterAPIKey,
+        let models = try? await OpenRouterClient.listModels(endpoint: endpoint, apiKey: key)
+      else { return }
+      settings.availableOpenRouterModels = models
     }
   }
 
@@ -764,15 +850,30 @@ final class ChatStore: ObservableObject {
     return lines.joined(separator: "\n")
   }
 
-  static func plain(_ error: Error) -> String {
+  static func plain(_ error: Error, mode: ChatProviderMode = .pc) -> String {
     if error is URLError {
-      return "The PC did not answer — check it is on and reachable."
+      return mode == .openRouter
+        ? "OpenRouter did not answer — check the connection."
+        : "The PC did not answer — check it is on and reachable."
     }
     if let clientError = error as? OllamaClient.ClientError {
       switch clientError {
       case .badAddress: return "The PC address in Settings is not usable."
       case .http(let code): return "The PC answered with an error (\(code))."
       case .server(let message): return message
+      }
+    }
+    if let routerError = error as? OpenRouterClient.ClientError {
+      switch routerError {
+      case .badAddress: return "The OpenRouter address in Settings is not usable."
+      case .noKey: return "OpenRouter needs its key. Add it in Settings."
+      case .http(let code, let message):
+        if code == 401 {
+          return "OpenRouter did not accept the key. Check the key in Settings."
+        }
+        if let message { return "OpenRouter said: \(message)" }
+        return "OpenRouter answered with an error (\(code))."
+      case .server(let message): return "OpenRouter said: \(message)"
       }
     }
     if let serviceError = error as? PCChatService.ServiceError {
