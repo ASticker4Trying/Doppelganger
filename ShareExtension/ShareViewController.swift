@@ -93,7 +93,7 @@ private struct ShareView: View {
         } header: {
           Text("Your PC")
         } footer: {
-          Text("The same address Doppelganger uses. The chat is saved on the PC.")
+          Text("The share sheet keeps its own PC address and model — the Doppelganger app's settings don't apply here, and shares always go to the PC, even if the app is set to OpenRouter. The chat is saved on the PC.")
         }
         if let status {
           Section {
@@ -191,6 +191,7 @@ private struct ShareView: View {
       let memory = SettingsStore.memoryBase(from: ollama)
     else {
       status = "That PC address is not usable."
+      announceStatus()
       isWorking = false
       return
     }
@@ -233,10 +234,22 @@ private struct ShareView: View {
       _ = try await PCChatService.createChat(bases: [memory], chat: chat)
       status = "Saved to Doppelganger. Open the app and it is in your chats."
       didSave = true
+      announceStatus()
     } catch {
       status = "It did not reach the PC. Check the address, and that the PC is on."
+      announceStatus()
     }
     isWorking = false
+  }
+
+  /// Status changes are announced, not just written (build 4,
+  /// audit finding 13): in a share sheet he should not have to
+  /// hunt by swipe to learn whether the send landed. The app's
+  /// Announcer is not among the extension's sources, so this is
+  /// the same one-line post, kept locally.
+  private func announceStatus() {
+    guard let status else { return }
+    UIAccessibility.post(notification: .announcement, argument: status)
   }
 }
 

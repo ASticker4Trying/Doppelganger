@@ -122,6 +122,16 @@ final class SettingsStore: ObservableObject {
     didSet { defaults.set(standingInstructions, forKey: Keys.standingInstructions) }
   }
 
+  /// Rolling chat summaries on the PC (build 4, chat commits):
+  /// each chat's record on the PC carries a summary of the
+  /// conversation so far alongside its full transcript, and
+  /// reopening a chat brings the summary back into context.
+  /// Default ON. Chats themselves are always saved on the PC —
+  /// this governs only the summary.
+  @Published var chatSummarySync: Bool {
+    didSet { defaults.set(chatSummarySync, forKey: Keys.chatSummarySync) }
+  }
+
   init() {
     pcAddress = defaults.string(forKey: Keys.pcAddress) ?? "http://100.75.74.122:11434"
     lanAddress = defaults.string(forKey: Keys.lanAddress) ?? "http://192.168.12.177:11434"
@@ -146,6 +156,7 @@ final class SettingsStore: ObservableObject {
     let storedCtx = defaults.integer(forKey: Keys.numCtx)
     numCtx = SettingsStore.contextChoices.contains(storedCtx) ? storedCtx : 4096
     standingInstructions = defaults.string(forKey: Keys.standingInstructions) ?? ""
+    chatSummarySync = defaults.object(forKey: Keys.chatSummarySync) as? Bool ?? true
   }
 
   // MARK: - Addresses
@@ -246,5 +257,6 @@ final class SettingsStore: ObservableObject {
     static let brailleCleanFormatting = "settings.brailleCleanFormatting"
     static let numCtx = "settings.numCtx"
     static let standingInstructions = "settings.standingInstructions"
+    static let chatSummarySync = "settings.chatSummarySync"
   }
 }

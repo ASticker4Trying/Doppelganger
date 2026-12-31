@@ -14,12 +14,22 @@ import UniformTypeIdentifiers
 /// stay for touch. Focus is directed on open and after a reply
 /// (findings 7 and 8). Delete asks first (finding 1). Export is
 /// generated on tap and always present (finding 19).
+///
+/// Build 4: the composer is a UITextView wrapper so Braille
+/// Screen Input's three-finger swipe up (the Return key) sends,
+/// like every other chat app; the opening focus claim re-runs
+/// when a list-opened chat's body lands (finding 6) and from the
+/// last row's own appearance (finding 7); Regenerate's
+/// replacement reply claims focus (finding 8); a failed body load
+/// shows a Retry instead of a fake new chat (bug 1).
 struct ChatView: View {
   @EnvironmentObject private var store: ChatStore
   @EnvironmentObject private var speech: SpeechController
+  @EnvironmentObject private var settings: SettingsStore
   @Environment(\.dismiss) private var dismiss
 
   @State private var composerText = ""
+  @State private var composerHeight: CGFloat = 38
   @StateObject private var dictation = DictationController()
   @State private var dictationBase = ""
   @State private var photoItems: [PhotosPickerItem] = []
@@ -34,6 +44,11 @@ struct ChatView: View {
   @State private var exportFile: ExportFile?
   @State private var voicePhase: VoicePhase = .off
   @State private var didLandFocus = false
+  /// True once the opening claim has actually landed on a
+  /// message; the placeholder claim (empty chat, body still
+  /// loading) lands on the composer and leaves this false, so
+  /// the claim re-runs when the body arrives (build 4, finding 6).
+  @State private var landedOnMessage = false
   @AccessibilityFocusState private var focus: FocusTarget?
 
   private enum VoicePhase {
@@ -57,6 +72,21 @@ struct ChatView: View {
   }
 
   private var chat: ChatConversation? { store.current }
+
+  /// The opening focus claim: land on the last message when
+  /// there is one, else the composer. Runs from the open timer,
+  /// from the last message row's own appearance (build 4,
+  /// finding 7 — a claim tied only to a guessed delay can be
+  /// dropped by a slow push transition), and again when a
+  /// list-opened chat's body finishes loading (finding 6).
+  private func claimLanding() {
+    if let last = chat?.messages.last {
+      landedOnMessage = true
+      focus = .message(last.id)
+    } else if !landedOnMessage {
+      focus = .composer
+    }
+  }
 
   var body: some View {
     VStack(spacing: 0) {
@@ -117,10 +147,12 @@ struct ChatView: View {
           } label: {
             Label("Export chat as text", systemImage: "square.and.arrow.up")
           }
-          Button {
-            store.wakeModel()
-          } label: {
-            Label("Wake Mimic", systemImage: "sun.max")
+          if settings.providerMode == .pc {
+            Button {
+              store.wakeModel()
+            } label: {
+              Label("Wake Mimic", systemImage: "sun.max")
+            }
           }
           if voicePhase == .off {
             Button {
@@ -221,22 +253,40 @@ struct ChatView: View {
       if !didLandFocus {
         didLandFocus = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-          if let last = chat?.messages.last {
-            focus = .message(last.id)
-          } else {
-            focus = .composer
-          }
+          claimLanding()
         }
       }
+    }
+    .onChange(of: store.currentLoading) { _, loading in
+      // A list-opened chat's body just landed: the opening claim
+      // ran against the empty placeholder and could only park
+      // focus on the composer, so claim the last message now
+      // (build 4, audit finding 6). If he has already moved focus
+      // himself, leave it where it is.
+      if !loading, !landedOnMessage, focus == .composer || focus == nil {
+        claimLanding()
+      }
+    }
+    .onChange(of: settings.providerMode) { _, _ in
+      // A mode switch in Settings refreshes the awake line, so
+      // it never goes on describing the old mode (build 4,
+      // design 15).
+      Task { await store.refreshAwakeStatus() }
     }
     .onChange(of: store.isGenerating) { _, generating in
       if !generating {
         // If his focus was resting on the composer controls when
         // the reply landed, move it to the reply instead of
         // letting it fall to the top of the screen (finding 8).
-        if focus == .sendOrStop, let id = store.lastFinishedMessageID {
+        // Build 4: the same move happens when Regenerate armed
+        // it — regenerate removed the row his focus was standing
+        // on, so the replacement reply claims focus itself.
+        if focus == .sendOrStop || store.replyFocusArmed,
+          let id = store.lastFinishedMessageID
+        {
           focus = .message(id)
         }
+        store.replyFocusArmed = false
         if voicePhase == .waiting {
           if speech.isSpeaking {
             voicePhase = .speaking
@@ -278,11 +328,17 @@ struct ChatView: View {
           .accessibilityElement(children: .combine)
       }
       Spacer()
-      Button("Wake Mimic") {
-        store.wakeModel()
+      // Wake exists only in PC mode: in OpenRouter mode it could
+      // only correct him ("There is nothing to wake"), so it is
+      // not offered (build 4, design 15). The awake line itself
+      // already carries the key status there.
+      if settings.providerMode == .pc {
+        Button("Wake Mimic") {
+          store.wakeModel()
+        }
+        .font(.callout)
+        .accessibilityLabel("Wake Mimic")
       }
-      .font(.callout)
-      .accessibilityLabel("Wake Mimic")
     }
     .padding(.horizontal)
     .padding(.vertical, 4)
@@ -300,6 +356,20 @@ struct ChatView: View {
               .foregroundStyle(.secondary)
               .accessibilityElement(children: .combine)
               .accessibilityLabel("Loading this chat from the PC")
+          } else if store.currentLoadFailed {
+            // A failed load must not pose as a new chat (build 4,
+            // audit bug 1): it says what happened and offers the
+            // retry, and sending stays refused until a body lands.
+            VStack(alignment: .leading, spacing: 8) {
+              Text("The full chat could not be loaded. The PC did not answer.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .accessibilityElement(children: .combine)
+              Button("Retry loading chat") {
+                store.retryLoadCurrent()
+              }
+              .accessibilityLabel("Retry loading chat")
+            }
           } else if (chat?.messages ?? []).isEmpty {
             Text("New chat. Type a message, dictate, or attach a photo.")
               .font(.callout)
@@ -353,6 +423,14 @@ struct ChatView: View {
   private func messageRow(_ message: ChatMessage) -> some View {
     let cleaned = TextClean.plain(message.content)
     let isLast = chat?.messages.last?.id == message.id
+    // While this row is the reply being streamed, its
+    // accessibility label stays a stable "replying" line instead
+    // of the partial text (build 4, audit finding 9): the buffer
+    // republishes the row about ten times a second, and a label
+    // that rewrites itself that fast cannot be read by swipe or
+    // braille. The visible text keeps streaming; the full text
+    // becomes the label when generation finishes.
+    let isStreaming = store.isGenerating && isLast && message.role == "assistant"
     VStack(alignment: .leading, spacing: 6) {
       Text(message.role == "user" ? "You" : "Mimic")
         .font(.caption)
@@ -378,6 +456,11 @@ struct ChatView: View {
           .font(.callout)
           .foregroundStyle(.secondary)
       }
+      if message.stoppedEarly == true {
+        Text("Reply stopped early.")
+          .font(.callout)
+          .foregroundStyle(.secondary)
+      }
       if !cleaned.isEmpty {
         Text(cleaned)
           .textSelection(.enabled)
@@ -392,8 +475,17 @@ struct ChatView: View {
     }
     .frame(maxWidth: .infinity, alignment: .leading)
     .accessibilityElement(children: .ignore)
-    .accessibilityLabel(rowLabel(for: message, cleaned: cleaned))
+    .accessibilityLabel(isStreaming ? "Mimic is replying." : rowLabel(for: message, cleaned: cleaned))
     .accessibilityFocused($focus, equals: .message(message.id))
+    .onAppear {
+      // The last row claims the opening focus from its own
+      // appearance, in addition to the open timer (build 4,
+      // finding 7): a claim tied only to a guessed delay can be
+      // dropped by a slow push transition and was never retried.
+      if isLast, !landedOnMessage {
+        claimLanding()
+      }
+    }
     .accessibilityActions {
       if message.role == "assistant" && !message.content.isEmpty {
         if speech.speakingMessageID == message.id && speech.isSpeaking {
@@ -450,6 +542,7 @@ struct ChatView: View {
       if message.quotedText != nil { parts.append("About an earlier reply") }
     } else {
       parts.append("Mimic said")
+      if message.stoppedEarly == true { parts.append("Reply stopped early") }
     }
     if !cleaned.isEmpty { parts.append(cleaned) }
     return parts.joined(separator: ". ")
@@ -624,8 +717,8 @@ struct ChatView: View {
         }
         .accessibilityLabel("Attach a photo or a document")
 
-        TextField("Message", text: $composerText, axis: .vertical)
-          .lineLimit(1...5)
+        ComposerTextView(text: $composerText, height: $composerHeight, onSend: sendComposer)
+          .frame(height: composerHeight)
           .accessibilityLabel("Message")
           .accessibilityFocused($focus, equals: .composer)
 
@@ -650,9 +743,7 @@ struct ChatView: View {
           .accessibilityFocused($focus, equals: .sendOrStop)
         } else {
           Button {
-            let text = composerText
-            composerText = ""
-            store.send(text: text)
+            sendComposer()
           } label: {
             Image(systemName: "arrow.up.circle.fill")
               .font(.title3)
@@ -670,6 +761,25 @@ struct ChatView: View {
       .padding(.vertical, 6)
     }
     .background(.bar)
+  }
+
+  /// The one send routine, used by the Send button and by the
+  /// composer's Return key (build 4, braille-send item: Braille
+  /// Screen Input's three-finger swipe up issues Return, and the
+  /// composer routes it here). The guards mirror the Send
+  /// button's disabled state exactly — not while the chat body
+  /// is loading, not while a reply is generating, and not with
+  /// nothing to send — so a Return that cannot send keeps the
+  /// draft instead of clearing it into a refused send. An
+  /// attachments-only message still sends, as the button allows.
+  private func sendComposer() {
+    let text = composerText
+    guard !store.isGenerating, !store.currentLoading,
+      !(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        && store.pendingImages.isEmpty && store.pendingDocumentText == nil)
+    else { return }
+    composerText = ""
+    store.send(text: text)
   }
 
   private func toggleDictation() {

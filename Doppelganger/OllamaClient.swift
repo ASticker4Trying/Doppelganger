@@ -189,6 +189,7 @@ enum OllamaClient {
     guard (200..<300).contains(http.statusCode) else { throw ClientError.http(http.statusCode) }
 
     var full = ""
+    var sawDone = false
     for try await line in bytes.lines {
       let trimmed = line.trimmingCharacters(in: .whitespaces)
       guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { continue }
@@ -198,8 +199,16 @@ enum OllamaClient {
         full += piece
         onToken(piece)
       }
-      if chunk.done == true { break }
+      if chunk.done == true {
+        sawDone = true
+        break
+      }
     }
+    // A stream that simply closes without its done line is a
+    // failure, not a finished reply (build 4, audit bug 3): the
+    // partial text takes the marked "stopped early" path instead
+    // of landing in the chat as if it were whole.
+    guard sawDone else { throw ClientError.server("The reply ended before it finished.") }
     return full
   }
 

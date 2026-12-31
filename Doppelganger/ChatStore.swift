@@ -29,6 +29,11 @@ final class ChatStore: ObservableObject {
   @Published var current: ChatConversation?
   /// True while an opened chat's full body is still being fetched.
   @Published var currentLoading = false
+  /// True when an opened chat's body fetch failed: the chat on
+  /// screen is an empty placeholder carrying the real store id,
+  /// sending stays refused, and a Retry is offered (build 4,
+  /// audit bug 1).
+  @Published var currentLoadFailed = false
   @Published var isGenerating = false
   /// Plain-language status shown at the top of the open chat:
   /// save failures, stopped replies, unreachable PC.
@@ -58,10 +63,32 @@ final class ChatStore: ObservableObject {
   let speech: SpeechController
 
   private var generationTask: Task<Void, Never>?
-  /// Memories pulled for the open chat, fetched once, at its first
-  /// exchange, and folded into the system prompt from then on.
+  /// Memories pulled for the open chat from the PC store, folded
+  /// into the system prompt. Build 4 (audit M3): re-queried when
+  /// a new question arrives and merged, not fetched once for the
+  /// chat's whole life.
   private var contextMemories: [String] = []
-  private var contextFetched = false
+  /// The latest user question the memory store has actually been
+  /// queried with for this chat. A fetch that never reached the
+  /// store does not set this (build 4, audit M2), so the next
+  /// exchange retries instead of the chat running memory-free
+  /// for its whole session off one hiccup.
+  private var lastContextQuery: String?
+  /// Rolling-summary bookkeeping (build 4, chat commits): which
+  /// chat the record summary was last refreshed for, and how
+  /// many visible messages it covered. Session-level only — a
+  /// summary fetched with a reopened chat is adopted on first
+  /// refresh check.
+  private var summaryChatID: String?
+  private var summaryMessageCount = 0
+  /// Whether the open chat's full body has actually been fetched
+  /// (or the chat was created here). Sending and saving are
+  /// refused while this is false, so a failed load can never
+  /// overwrite the stored history with a stub (build 4, bug 1).
+  private var currentBodyLoaded = true
+  /// Set by regenerate(): the view moves VoiceOver focus to the
+  /// replacement reply when it finishes (build 4, finding 8).
+  var replyFocusArmed = false
   /// Photos sent this session, keyed by their message's id, so
   /// Regenerate can show the model the same photo again (audit
   /// finding 2). Session-only by design: photos are never stored.
@@ -160,8 +187,10 @@ final class ChatStore: ObservableObject {
     isGenerating = false
     current = ChatConversation(title: "New chat", model: settings.activeModel)
     currentLoading = false
+    currentLoadFailed = false
+    currentBodyLoaded = true
     contextMemories = []
-    contextFetched = false
+    lastContextQuery = nil
     statusMessage = nil
     lastFinishedMessageID = nil
     autoTitlePending = false
@@ -180,21 +209,52 @@ final class ChatStore: ObservableObject {
     autoTitlePending = false
     clearPending()
     contextMemories = []
-    contextFetched = false
+    lastContextQuery = nil
     current = ChatConversation(
       id: summary.id, title: summary.title, model: summary.model, messages: [])
     currentLoading = true
+    currentLoadFailed = false
+    currentBodyLoaded = false
     Task { [weak self] in
-      guard let self else { return }
-      do {
-        let fresh = try await PCChatService.getChat(bases: self.settings.memoryBaseURLs, id: summary.id)
-        if self.current?.id == summary.id { self.current = fresh }
-      } catch {
-        if self.current?.id == summary.id {
-          self.statusMessage = "The full chat could not be loaded. The PC did not answer."
-        }
-      }
-      if self.current?.id == summary.id { self.currentLoading = false }
+      await self?.fetchBody(id: summary.id)
+    }
+  }
+
+  /// Fetches an opened chat's full body and swaps it in. On
+  /// failure the chat stays an unloaded placeholder: the load is
+  /// marked failed, sending and saving stay refused (build 4,
+  /// audit bug 1 — build 3 cleared the loading flag into a usable
+  /// empty chat, and the first send overwrote the stored history
+  /// with just that message), and the failure is announced, with
+  /// a Retry on screen.
+  private func fetchBody(id: String) async {
+    do {
+      let fresh = try await PCChatService.getChat(bases: settings.memoryBaseURLs, id: id)
+      guard current?.id == id else { return }
+      current = fresh
+      currentBodyLoaded = true
+      currentLoadFailed = false
+      currentLoading = false
+      Announce.post("Chat loaded.")
+    } catch {
+      guard current?.id == id else { return }
+      currentLoadFailed = true
+      currentLoading = false
+      statusMessage = "The full chat could not be loaded. The PC did not answer."
+      Announce.post("The full chat could not be loaded. The PC did not answer.")
+    }
+  }
+
+  /// The Retry on the failed-load state: runs the body fetch
+  /// again for the chat still on screen.
+  func retryLoadCurrent() {
+    guard let chat = current, !chat.isLocalOnly, !currentLoading else { return }
+    let id = chat.id
+    currentLoading = true
+    currentLoadFailed = false
+    statusMessage = nil
+    Task { [weak self] in
+      await self?.fetchBody(id: id)
     }
   }
 
@@ -209,9 +269,11 @@ final class ChatStore: ObservableObject {
     autoTitlePending = false
     clearPending()
     contextMemories = []
-    contextFetched = false
+    lastContextQuery = nil
     current = chat
     currentLoading = false
+    currentLoadFailed = false
+    currentBodyLoaded = true
     guard !chat.isLocalOnly else { return }
     Task { [weak self] in
       guard let self else { return }
@@ -239,10 +301,10 @@ final class ChatStore: ObservableObject {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty || !pendingImages.isEmpty || pendingDocumentText != nil else { return }
     guard !isGenerating else { return }
-    // Never send into a chat whose body is still loading: the
-    // save that follows would replace the stored history with
-    // only the new message.
-    guard !currentLoading else { return }
+    // Never send into a chat whose body is still loading — or
+    // whose load failed: the save that follows would replace the
+    // stored history with only the new message (build 4, bug 1).
+    guard !currentLoading, currentBodyLoaded else { return }
     speech.stop()
     if current == nil { startNewChat() }
     guard var chat = current else { return }
@@ -297,6 +359,11 @@ final class ChatStore: ObservableObject {
     speech.stop()
     chat.messages.removeLast()
     current = chat
+    // Regenerate was invoked from the reply itself, which is
+    // about to be removed from under VoiceOver focus: arm the
+    // flag so the view moves focus to the replacement reply when
+    // it finishes (build 4, audit finding 8).
+    replyFocusArmed = true
     generateReply(imageMessageID: userMessage.id, images: images)
   }
 
@@ -310,7 +377,7 @@ final class ChatStore: ObservableObject {
     send(text: "Say it shorter.")
   }
 
-  private func generateReply(imageMessageID: String?, images: [Data]?) {
+  private func generateReply(imageMessageID: String?, images: [Data]?, allowSummarize: Bool = true) {
     guard let chat = current else { return }
     isGenerating = true
     statusMessage = nil
@@ -320,8 +387,13 @@ final class ChatStore: ObservableObject {
       guard let self else { return }
       var working = chat
       // Long chats: fold the older turns into a summary message
-      // before building the request (feature 4).
-      await self.maybeSummarize(chat: &working)
+      // before building the request (feature 4). An outbox-driven
+      // generation skips the swap when this chat is the one on
+      // screen, so the conversation is never restructured under
+      // his finger (build 4, audit finding 12).
+      if allowSummarize, await self.maybeSummarize(chat: &working) {
+        Announce.post("Earlier messages were summarized to make room.")
+      }
       if Task.isCancelled {
         self.isGenerating = false
         self.generationTask = nil
@@ -334,10 +406,9 @@ final class ChatStore: ObservableObject {
       let history = Array(working.messages.dropLast())
 
       // Standing instructions first, then the braille-clean
-      // shaping when it is on, then — once per chat, at its first
-      // exchange — the memories the PC store picks for the
-      // opening question (on the service's short fuse now, audit
-      // finding 11: memories never gate a reply).
+      // shaping when it is on, then the memories the PC store
+      // picks for the latest question (on the service's short
+      // fuse, audit finding 11: memories never gate a reply).
       var systemParts: [String] = []
       let instructions = self.settings.standingInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
       if !instructions.isEmpty { systemParts.append(instructions) }
@@ -345,17 +416,40 @@ final class ChatStore: ObservableObject {
         systemParts.append(
           "Answer in short, plain sentences. Do not use markdown formatting, bullet lists, headings, or tables.")
       }
-      if !self.contextFetched {
-        let opening = history.last { $0.role == "user" }?.content ?? ""
-        self.contextMemories = await PCChatService.contextMemories(
-          bases: self.settings.memoryBaseURLs, question: opening)
-        self.contextFetched = true
+      // Memory pull (build 4, audit M1–M3): the store is queried
+      // with the latest user message — at the first exchange, and
+      // again whenever a new question arrives — and the results
+      // merge into what the chat already holds. The query is
+      // only marked done when a base actually answered, so a
+      // failed fetch retries on the next exchange instead of
+      // latching the chat memory-free for its whole session.
+      let latestQuestion = history.last { $0.role == "user" }?.content ?? ""
+      if !latestQuestion.isEmpty, latestQuestion != self.lastContextQuery {
+        let result = await PCChatService.contextMemories(
+          bases: self.settings.memoryBaseURLs, question: latestQuestion)
+        if result.reached {
+          self.lastContextQuery = latestQuestion
+          for memory in result.memories where !self.contextMemories.contains(memory) {
+            self.contextMemories.append(memory)
+          }
+        }
       }
       if !self.contextMemories.isEmpty {
         let bullets = self.contextMemories.map { "- " + $0 }.joined(separator: "\n")
         systemParts.append("Things you remember about the person you are talking with:\n" + bullets)
       }
-      if let summary = history.first(where: { $0.isSummary }) {
+      // Pull-back (build 4, chat commits): the open chat's
+      // stored record summary comes back into context alongside
+      // the /context memories — this is how a continued chat
+      // remembers itself after the in-app history compacted or
+      // the app relaunched. The record's rolling summary is the
+      // freshest account; when the record has none, the
+      // compaction summary message rides instead (build 2's
+      // behavior, unchanged).
+      let recordSummary = working.summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      if settings.chatSummarySync, !recordSummary.isEmpty {
+        systemParts.append("Summary of this conversation so far:\n" + recordSummary)
+      } else if let summary = history.first(where: { $0.isSummary }) {
         systemParts.append("Summary of the earlier part of this conversation:\n" + summary.content)
       }
       var outgoing: [OllamaClient.OutgoingMessage] = []
@@ -440,6 +534,11 @@ final class ChatStore: ObservableObject {
     case .cancelled:
       if partial.isEmpty {
         chat.messages.remove(at: index)
+      } else {
+        // The partial reply stays, marked in the chat itself —
+        // the status line alone is replaced by the next event
+        // (build 4, audit bug 3).
+        chat.messages[index].stoppedEarly = true
       }
       current = chat
       statusMessage = "Reply stopped."
@@ -449,6 +548,7 @@ final class ChatStore: ObservableObject {
         chat.messages.remove(at: index)
         statusMessage = "The reply did not arrive. \(Self.plain(error, mode: settings.providerMode))"
       } else {
+        chat.messages[index].stoppedEarly = true
         statusMessage = "The reply stopped early. \(Self.plain(error, mode: settings.providerMode))"
       }
       current = chat
@@ -470,7 +570,15 @@ final class ChatStore: ObservableObject {
         }
       }
     }
-    Task { await self.persistCurrent() }
+    Task {
+      await self.persistCurrent()
+      // The rolling record summary refreshes after the commit
+      // lands, so a brand-new chat already has its store id
+      // (build 4, chat commits).
+      if case .success = outcome {
+        await self.refreshRollingSummary()
+      }
+    }
     Task { await self.refreshAwakeStatus() }
     Task { await self.processOutbox() }
   }
@@ -556,13 +664,15 @@ final class ChatStore: ObservableObject {
   /// replaced by one summary message, which rides in the stored
   /// chat and is folded into the system prompt from then on. A
   /// failed summary changes nothing — the chat just goes on.
-  private func maybeSummarize(chat: inout ChatConversation) async {
+  /// Returns whether the swap happened, so the caller can
+  /// announce it (build 4, audit finding 12).
+  private func maybeSummarize(chat: inout ChatConversation) async -> Bool {
     let visible = chat.messages.filter { !$0.isSummary }
     let existingSummary = chat.messages.first { $0.isSummary }?.content
     let charCount = visible.reduce(0) {
       $0 + $1.content.count + ($1.attachmentText?.count ?? 0) + ($1.quotedText?.count ?? 0)
     }
-    guard charCount > settings.numCtx * 3, visible.count > 8 else { return }
+    guard charCount > settings.numCtx * 3, visible.count > 8 else { return false }
     let keep = Array(visible.suffix(6))
     let cut = Array(visible.dropLast(6))
     var parts: [String] = []
@@ -577,11 +687,75 @@ final class ChatStore: ObservableObject {
       + "\n\nWrite a compact summary of this conversation so far: the topics, decisions, and any facts worth remembering. Plain sentences only."
     guard let raw = try? await completeReply(
       messages: [.init(role: "user", content: prompt)]
-    ) else { return }
+    ) else { return false }
     let summary = TextClean.plain(raw).trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !summary.isEmpty else { return }
+    guard !summary.isEmpty else { return false }
     let summaryMessage = ChatMessage(role: "system", content: summary, kind: "summary")
     chat.messages = [summaryMessage] + keep
+    return true
+  }
+
+  // MARK: - Chat commits: the rolling record summary (build 4)
+
+  /// Keeps the open chat's PC record carrying a summary of the
+  /// conversation so far, alongside the full transcript that
+  /// persistCurrent already commits after every completed
+  /// exchange — so the record is complete and self-describing
+  /// even if the app dies mid-chat, and a reopened chat can pull
+  /// its summary back into context (see generateReply).
+  ///
+  /// Discipline, per the M2 lesson: best-effort and silent. A
+  /// failure — PC unreachable, backend error, an empty answer —
+  /// changes nothing and latches nothing; the cadence check runs
+  /// again after the next exchange. Runs after a reply finishes,
+  /// never in the reply's path, so reaching the PC can never
+  /// block chatting. Cadence: a first summary once a chat has
+  /// two messages, then a refresh whenever the chat has grown
+  /// by six messages since the summary was written.
+  private func refreshRollingSummary() async {
+    guard settings.chatSummarySync,
+      let chat = current, !chat.isLocalOnly
+    else { return }
+    let visible = chat.messages.filter { !$0.isSummary }
+    guard visible.count >= 2 else { return }
+    if chat.summary != nil {
+      if summaryChatID == chat.id {
+        guard visible.count - summaryMessageCount >= 6 else { return }
+      } else {
+        // A summary arrived with the fetched record and this
+        // session has not stamped it: adopt the current count
+        // as its stamp and let the cadence run from here.
+        summaryChatID = chat.id
+        summaryMessageCount = visible.count
+        return
+      }
+    }
+    var parts: [String] = []
+    if let existing = chat.summary, !existing.isEmpty {
+      parts.append("Summary so far:\n\(existing)")
+    }
+    if let compaction = chat.messages.first(where: { $0.isSummary }) {
+      parts.append("Summary of the earliest part:\n\(compaction.content)")
+    }
+    parts.append(
+      "Conversation:\n"
+        + visible.map { "\($0.role == "user" ? "User" : "Assistant"): \($0.content)" }
+          .joined(separator: "\n"))
+    let prompt = parts.joined(separator: "\n\n")
+      + "\n\nWrite a compact summary of this conversation so far: the topics, decisions, and any facts worth remembering. Plain sentences only."
+    guard let raw = try? await completeReply(
+      messages: [.init(role: "user", content: prompt)]
+    ) else { return }
+    let summary = TextClean.plain(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !summary.isEmpty,
+      var updated = current, updated.id == chat.id,
+      updated.messages.filter({ !$0.isSummary }).count == visible.count
+    else { return }
+    updated.summary = summary
+    current = updated
+    summaryChatID = chat.id
+    summaryMessageCount = visible.count
+    await persistCurrent()
   }
 
   // MARK: - Auto-title (feature 18)
@@ -631,11 +805,30 @@ final class ChatStore: ObservableObject {
   func processOutbox() async {
     guard !isProcessingOutbox, !isGenerating, let item = outbox.first else { return }
     if let cur = current, cur.id != item.chat.id, !cur.isLocalOnly { return }
+    // A queued photo message whose photo did not survive the
+    // relaunch must not be answered blind (build 4, audit
+    // bug 4): regenerate() has always refused this case with a
+    // plain note; the outbox path now does the same, and the
+    // item leaves the queue instead of retrying forever.
+    if let message = item.chat.messages.first(where: { $0.id == item.messageID }),
+      message.hasImage == true, sessionImages[item.messageID] == nil
+    {
+      let note = "A queued message was not sent: its photo is no longer in this session, so it cannot be answered."
+      statusMessage = note
+      Announce.post(note)
+      outbox.removeFirst()
+      saveOutbox()
+      return
+    }
     isProcessingOutbox = true
     defer { isProcessingOutbox = false }
+    let onScreenID = current?.id
     current = item.chat
+    // The outbox snapshot is the chat's full body, in hand.
+    currentBodyLoaded = true
+    currentLoadFailed = false
     contextMemories = []
-    contextFetched = false
+    lastContextQuery = nil
     let savedOK = await persistCurrent()
     guard savedOK, let chat = current else { return }
     outbox.removeFirst()
@@ -643,7 +836,9 @@ final class ChatStore: ObservableObject {
     if let index = chat.messages.firstIndex(where: { $0.id == item.messageID }),
       index == chat.messages.count - 1
     {
-      generateReply(imageMessageID: item.messageID, images: sessionImages[item.messageID])
+      generateReply(
+        imageMessageID: item.messageID, images: sessionImages[item.messageID],
+        allowSummarize: onScreenID != item.chat.id)
     }
   }
 
@@ -656,6 +851,10 @@ final class ChatStore: ObservableObject {
   @discardableResult
   func persistCurrent() async -> Bool {
     guard let chat = current else { return false }
+    // Never persist a chat whose body was never successfully
+    // fetched: the save would replace the stored history with
+    // the placeholder (build 4, audit bug 1).
+    guard currentBodyLoaded else { return false }
     do {
       let saved: ChatConversation
       if chat.isLocalOnly {
@@ -776,6 +975,29 @@ final class ChatStore: ObservableObject {
     }
   }
 
+  /// After a key is saved in Settings, asks OpenRouter for its
+  /// model list and reports whether the key was refused (build 4,
+  /// audit design 17): a mistyped key used to stay silent until
+  /// the first message failed. On success the picker is fed, as
+  /// loadAvailableModels would do.
+  func openRouterKeyWasRefused() async -> Bool {
+    guard let endpoint = settings.openRouterBaseURL,
+      let key = settings.openRouterAPIKey
+    else { return false }
+    do {
+      let models = try await OpenRouterClient.listModels(endpoint: endpoint, apiKey: key)
+      settings.availableOpenRouterModels = models
+      return false
+    } catch let error as OpenRouterClient.ClientError {
+      if case .http(let code, _) = error {
+        return code == 401 || code == 403
+      }
+      return false
+    } catch {
+      return false
+    }
+  }
+
   // MARK: - Housekeeping
 
   func renameCurrent(to newTitle: String) async {
@@ -791,7 +1013,18 @@ final class ChatStore: ObservableObject {
   func deleteChat(id: String) async {
     speech.stop()
     if !id.hasPrefix("local-") {
-      _ = try? await PCChatService.deleteChat(bases: settings.memoryBaseURLs, id: id)
+      // Success is announced only when the PC confirms the
+      // delete (build 4, audit bug 2): build 3 discarded the
+      // result and announced "Chat deleted." even with the PC
+      // off, and the chat reappeared on the next reload.
+      let deleted = (try? await PCChatService.deleteChat(
+        bases: settings.memoryBaseURLs, id: id)) ?? false
+      guard deleted else {
+        let note = "The chat was not deleted. The PC did not answer."
+        statusMessage = note
+        Announce.post(note)
+        return
+      }
     }
     summaries.removeAll { $0.id == id }
     searchResults?.removeAll { $0.id == id }
@@ -882,6 +1115,11 @@ final class ChatStore: ObservableObject {
       case .http(let code): return "The PC answered with an error (\(code))."
       }
     }
-    return "Check the PC is on and on the same Tailscale network."
+    // The fallthrough is where novel failures land; it must not
+    // blame the PC for an OpenRouter-mode failure (build 4,
+    // audit bug 5).
+    return mode == .openRouter
+      ? "OpenRouter did not answer — check the connection and the key in Settings."
+      : "Check the PC is on and on the same Tailscale network."
   }
 }

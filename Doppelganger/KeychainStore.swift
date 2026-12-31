@@ -10,7 +10,12 @@ enum KeychainStore {
     Bundle.main.bundleIdentifier ?? "com.kita.doppelganger"
   }
 
-  static func set(_ value: String, account: String) {
+  /// Saves (or, given an empty value, removes) a value, and
+  /// reports whether the Keychain actually took it — build 4
+  /// (audit design 17): the save used to ignore the SecItemAdd
+  /// result, so a failed write was announced as saved.
+  @discardableResult
+  static func set(_ value: String, account: String) -> Bool {
     let data = Data(value.utf8)
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
@@ -18,11 +23,11 @@ enum KeychainStore {
       kSecAttrAccount as String: account,
     ]
     SecItemDelete(query as CFDictionary)
-    guard !value.isEmpty else { return }
+    guard !value.isEmpty else { return true }
     var attributes = query
     attributes[kSecValueData as String] = data
     attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-    SecItemAdd(attributes as CFDictionary, nil)
+    return SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
   }
 
   static func get(_ account: String) -> String? {

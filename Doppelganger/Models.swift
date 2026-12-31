@@ -12,6 +12,11 @@ import Foundation
 /// document's extracted text; `imageCount` counts attached photos;
 /// `verbatimText` marks a word-for-word photo read; `quotedText`
 /// holds a reply this message is asking about.
+///
+/// Build 4 field: `stoppedEarly` marks a reply that was cut off
+/// mid-stream (stopped, or the stream ended early), so the row can
+/// say so in the chat itself instead of only in the transient
+/// status line (audit bug 3).
 struct ChatMessage: Codable, Identifiable, Equatable {
   var id: String
   let role: String  // "user", "assistant", or "system" (the summary)
@@ -24,6 +29,7 @@ struct ChatMessage: Codable, Identifiable, Equatable {
   var attachmentText: String?
   var verbatimText: Bool?
   var quotedText: String?
+  var stoppedEarly: Bool?
 
   init(
     role: String,
@@ -34,7 +40,8 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     attachmentName: String? = nil,
     attachmentText: String? = nil,
     verbatimText: Bool? = nil,
-    quotedText: String? = nil
+    quotedText: String? = nil,
+    stoppedEarly: Bool? = nil
   ) {
     self.id = UUID().uuidString
     self.role = role
@@ -47,6 +54,7 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     self.attachmentText = attachmentText
     self.verbatimText = verbatimText
     self.quotedText = quotedText
+    self.stoppedEarly = stoppedEarly
   }
 
   init(from decoder: Decoder) throws {
@@ -62,11 +70,12 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     attachmentText = try? container.decode(String.self, forKey: .attachmentText)
     verbatimText = try? container.decode(Bool.self, forKey: .verbatimText)
     quotedText = try? container.decode(String.self, forKey: .quotedText)
+    stoppedEarly = try? container.decode(Bool.self, forKey: .stoppedEarly)
   }
 
   private enum CodingKeys: String, CodingKey {
     case id, role, content, created, hasImage, kind, imageCount
-    case attachmentName, attachmentText, verbatimText, quotedText
+    case attachmentName, attachmentText, verbatimText, quotedText, stoppedEarly
   }
 
   var isSummary: Bool { kind == "summary" }
@@ -83,6 +92,14 @@ struct ChatConversation: Codable, Identifiable, Equatable {
   var messages: [ChatMessage]
   var created: String?
   var updated: String?
+  /// The record's rolling summary (build 4, chat commits): a
+  /// compact summary of the conversation so far, kept on the PC
+  /// record alongside the full transcript and refreshed as the
+  /// chat proceeds. When a chat is reopened, the summary comes
+  /// back into the model's context; the transcript itself is the
+  /// detail. The store keeps the field verbatim, like the other
+  /// extras.
+  var summary: String?
 
   var isLocalOnly: Bool { id.hasPrefix("local-") }
 
@@ -111,10 +128,11 @@ struct ChatConversation: Codable, Identifiable, Equatable {
     messages = (try? container.decode([ChatMessage].self, forKey: .messages)) ?? []
     created = try? container.decode(String.self, forKey: .created)
     updated = try? container.decode(String.self, forKey: .updated)
+    summary = try? container.decode(String.self, forKey: .summary)
   }
 
   private enum CodingKeys: String, CodingKey {
-    case id, title, model, messages, created, updated
+    case id, title, model, messages, created, updated, summary
   }
 }
 

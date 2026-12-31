@@ -6,12 +6,20 @@ import SwiftUI
 /// live in the row's menu, delete always asks first (finding 1),
 /// and a labeled Reload button stands in for pull-to-refresh,
 /// which VoiceOver cannot do (finding 15).
+///
+/// Build 4: pin and delete are also VoiceOver custom actions on
+/// every row — summary rows and search results alike (finding
+/// 10; a context menu alone is the easiest gesture to miss, and
+/// search rows had no menu at all) — and returning from a chat
+/// restores focus to the row he opened (finding 11).
 struct ChatListView: View {
   @EnvironmentObject private var store: ChatStore
   @EnvironmentObject private var speech: SpeechController
   @State private var searchText = ""
   @State private var showingChat = false
   @State private var pendingDeletion: ChatSummary?
+  @State private var lastOpenedID: String?
+  @AccessibilityFocusState private var focusedChatID: String?
 
   var body: some View {
     NavigationStack {
@@ -113,6 +121,7 @@ struct ChatListView: View {
             ForEach(results) { chat in
               Button {
                 speech.stop()
+                lastOpenedID = chat.id
                 store.openChat(full: chat)
                 showingChat = true
               } label: {
@@ -125,7 +134,34 @@ struct ChatListView: View {
                     .foregroundStyle(.secondary)
                 }
               }
-              .accessibilityLabel("Open chat: \(chat.title). \(Self.subtitle(count: chat.messages.count, updated: chat.updated))")
+              .accessibilityLabel("Open chat: \(chat.title). \(Self.subtitle(count: chat.messages.count, updated: chat.updated))\(store.isPinned(chat.id) ? ". Pinned." : "")")
+              .accessibilityFocused($focusedChatID, equals: chat.id)
+              .accessibilityActions {
+                Button(store.isPinned(chat.id) ? "Unpin chat" : "Pin chat") {
+                  store.togglePin(id: chat.id)
+                }
+                Button("Delete chat", role: .destructive) {
+                  pendingDeletion = ChatSummary(
+                    id: chat.id, title: chat.title, model: chat.model,
+                    messageCount: chat.messages.count, created: chat.created, updated: chat.updated)
+                }
+              }
+              .contextMenu {
+                Button {
+                  store.togglePin(id: chat.id)
+                } label: {
+                  Label(
+                    store.isPinned(chat.id) ? "Unpin chat" : "Pin chat",
+                    systemImage: store.isPinned(chat.id) ? "pin.slash" : "pin")
+                }
+                Button(role: .destructive) {
+                  pendingDeletion = ChatSummary(
+                    id: chat.id, title: chat.title, model: chat.model,
+                    messageCount: chat.messages.count, created: chat.created, updated: chat.updated)
+                } label: {
+                  Label("Delete chat", systemImage: "trash")
+                }
+              }
             }
           }
         } header: {
@@ -141,6 +177,7 @@ struct ChatListView: View {
         ForEach(store.summaries) { summary in
           Button {
             speech.stop()
+            lastOpenedID = summary.id
             store.openChat(summary: summary)
             showingChat = true
           } label: {
@@ -155,6 +192,15 @@ struct ChatListView: View {
           }
           .accessibilityLabel(
             "Open chat: \(summary.title). \(Self.subtitle(count: summary.messageCount, updated: summary.updated))\(store.isPinned(summary.id) ? ". Pinned." : "")")
+          .accessibilityFocused($focusedChatID, equals: summary.id)
+          .accessibilityActions {
+            Button(store.isPinned(summary.id) ? "Unpin chat" : "Pin chat") {
+              store.togglePin(id: summary.id)
+            }
+            Button("Delete chat", role: .destructive) {
+              pendingDeletion = summary
+            }
+          }
           .contextMenu {
             Button {
               store.togglePin(id: summary.id)
@@ -173,6 +219,13 @@ struct ChatListView: View {
       }
     }
     .listStyle(.plain)
+    .onAppear {
+      // Back from a chat: focus returns to the row he opened
+      // instead of the top of the list (build 4, finding 11).
+      if let lastOpenedID {
+        focusedChatID = lastOpenedID
+      }
+    }
     .searchable(text: $searchText, prompt: "Search inside all chats")
     .onSubmit(of: .search) {
       Task { await store.search(query: searchText) }

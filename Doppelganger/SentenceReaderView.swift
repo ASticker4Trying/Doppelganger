@@ -29,6 +29,15 @@ struct SentenceReaderView: View {
                 .fontWeight(index == current ? .semibold : .regular)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityFocused($focusedSentence, equals: index)
+                .onAppear {
+                  // The first sentence claims focus from its own
+                  // appearance too, not only from the async hop
+                  // below (build 4, audit finding 7).
+                  if index == 0, !didLandFocus {
+                    didLandFocus = true
+                    focusedSentence = 0
+                  }
+                }
             }
           }
           .padding()

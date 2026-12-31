@@ -108,23 +108,39 @@ enum PCChatService {
 
   // MARK: - Memory
 
-  /// Memories relevant to a question, to fold into a new chat's
+  /// Memories relevant to a question, to fold into a chat's
   /// context. Silent-failure like Blind Sight's, and on a short
   /// fuse (audit finding 11): a dead memory service must never
   /// block or delay a chat, so this returns empty, quickly.
-  static func contextMemories(bases: [URL], question: String) async -> [String] {
-    guard let base = bases.first,
-      var components = URLComponents(url: base.appendingPathComponent("context"), resolvingAgainstBaseURL: false)
-    else { return [] }
-    components.queryItems = [URLQueryItem(name: "q", value: question)]
-    guard let url = components.url else { return [] }
-    var request = URLRequest(url: url)
-    request.httpMethod = "GET"
-    guard let data = try? await contextSession.data(for: request).0,
-      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-      let memories = json["memories"] as? [String]
-    else { return [] }
-    return memories
+  ///
+  /// Build 4 (audit M1/M2): the fetch walks every candidate base
+  /// like the rest of the service — build 3 tried only the first
+  /// address, so a dead Tailscale path left chats memory-free
+  /// while everything else worked over the LAN fallback. The
+  /// result also reports whether any base actually answered:
+  /// the caller latches "fetched" only on a fetch that reached
+  /// the store, so one hiccup cannot silence memory for a whole
+  /// chat session.
+  static func contextMemories(bases: [URL], question: String) async -> (memories: [String], reached: Bool) {
+    for base in bases {
+      guard var components = URLComponents(
+        url: base.appendingPathComponent("context"), resolvingAgainstBaseURL: false)
+      else { continue }
+      components.queryItems = [URLQueryItem(name: "q", value: question)]
+      guard let url = components.url else { continue }
+      var request = URLRequest(url: url)
+      request.httpMethod = "GET"
+      guard let (data, response) = try? await contextSession.data(for: request),
+        let http = response as? HTTPURLResponse
+      else { continue }
+      // An HTTP answer, good or bad, is an answer — but only a
+      // success means the store was reached.
+      guard (200..<300).contains(http.statusCode) else { continue }
+      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+      let memories = json?["memories"] as? [String]
+      return (memories ?? [], true)
+    }
+    return ([], false)
   }
 
   /// Files one memory. Reports success — the "Remember this"

@@ -14,6 +14,7 @@ struct SettingsView: View {
   @EnvironmentObject private var store: ChatStore
 
   @State private var openRouterKeyDraft = ""
+  @State private var showingRemoveKeyConfirm = false
 
   private var modelOptions: [String] {
     var options = settings.availableModels
@@ -48,6 +49,16 @@ struct SettingsView: View {
           Text(settings.providerMode == .pc
             ? "Your PC is answering. The model runs on your PC, and chats and memory are stored there."
             : "OpenRouter is answering. Chats and memory are still stored on your PC — OpenRouter only writes the replies.")
+        }
+
+        Section {
+          Toggle("Rolling chat summary", isOn: $settings.chatSummarySync)
+            .accessibilityLabel("Rolling chat summary")
+            .accessibilityHint("Keeps a short summary of each chat in its record on the PC, and brings the summary back when a chat continues.")
+        } header: {
+          Text("Chat records")
+        } footer: {
+          Text("Chats are always saved on the PC, in full, after every exchange. With this on, each chat's record also carries a short summary of the conversation so far, updated as you talk — and reopening a chat brings its summary back into the conversation.")
         }
 
         if settings.providerMode == .pc {
@@ -112,15 +123,27 @@ struct SettingsView: View {
             Button("Save OpenRouter key") {
               settings.setOpenRouterAPIKey(openRouterKeyDraft)
               openRouterKeyDraft = ""
-              Announce.post("OpenRouter key saved.")
-              Task { await store.loadAvailableModels() }
+              // Announce from the verified value, not the attempt
+              // (build 4, design 17): the Keychain write used to
+              // be taken on faith. Then check the key against
+              // OpenRouter itself, so a mistyped key is named now
+              // instead of at the first failed message.
+              if settings.openRouterKeyPresent {
+                Announce.post("OpenRouter key saved.")
+                Task {
+                  if await store.openRouterKeyWasRefused() {
+                    Announce.post("OpenRouter did not accept that key.")
+                  }
+                }
+              } else {
+                Announce.post("The key was not saved.")
+              }
             }
             .disabled(openRouterKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             .accessibilityLabel("Save OpenRouter key")
             if settings.openRouterKeyPresent {
               Button("Remove OpenRouter key", role: .destructive) {
-                settings.setOpenRouterAPIKey("")
-                Announce.post("OpenRouter key removed.")
+                showingRemoveKeyConfirm = true
               }
               .accessibilityLabel("Remove OpenRouter key")
             }
@@ -189,6 +212,17 @@ struct SettingsView: View {
       .navigationTitle("Settings")
       .task {
         await store.loadAvailableModels()
+      }
+      .confirmationDialog(
+        "Remove the OpenRouter key?", isPresented: $showingRemoveKeyConfirm, titleVisibility: .visible
+      ) {
+        Button("Remove key", role: .destructive) {
+          settings.setOpenRouterAPIKey("")
+          Announce.post("OpenRouter key removed.")
+        }
+        Button("Cancel", role: .cancel) {}
+      } message: {
+        Text("The key cannot be read back once it is removed. You will need a new key from OpenRouter to use OpenRouter again.")
       }
     }
   }
